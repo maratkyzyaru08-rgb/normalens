@@ -1,0 +1,79 @@
+import csv
+
+def load_norms(path="norms.csv"):
+    with open(path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    for r in rows:
+        r["value"] = float(r["value"])
+    return {r["id"]: r for r in rows}, rows
+
+STAIR_IDS = {
+    "Секциялық үй, 2 қабатты": ("S1", "S2"),
+    "Секциялық үй, 3 және одан көп қабатты": ("S3", "S4"),
+    "Дәліздік үй": ("S5", "S6"),
+    "Жертөле / цоколь / пәтерішілік баспалдақ": ("S7", "S8"),
+}
+
+def _cmp(op, a, b):
+    return a >= b if op == ">=" else a <= b
+
+def _item(n, label, user_value, ok, note=""):
+    unit = n["unit"]
+    return {
+        "id": n["id"], "parameter": label, "user_value": user_value,
+        "norm": f'{n["operator"]} {n["value"]:g} {unit}',
+        "status": "сәйкес" if ok else "сәйкес емес",
+        "clause": n["clause"], "quote_ru": n["quote_ru"],
+        "document": n["document"], "edition": n["edition_date"], "note": note,
+    }
+
+def run_checks(inp, norms):
+    """inp: dict; 0 or None means 'not entered' (skipped)."""
+    out = []
+    def has(k):
+        return inp.get(k) not in (None, 0, 0.0)
+
+    def simple(nid, key, label=None):
+        n = norms[nid]
+        v = inp[key]
+        out.append(_item(n, label or n["parameter"], v, _cmp(n["operator"], v, n["value"])))
+
+    # stairs
+    w_id, s_id = STAIR_IDS[inp["stair_type"]]
+    if has("stair_width"): simple(w_id, "stair_width")
+    if has("stair_slope_n"): simple(s_id, "stair_slope_n")
+    # corridors
+    if has("corridor_width"):
+        simple("C1", "corridor_width")
+        if inp["building_type"] == "Дәліздік үй" and has("corridor_length"):
+            nid = "C2" if inp["corridor_length"] <= 40 else "C3"
+            simple(nid, "corridor_width")
+        if inp.get("accessible_family"):
+            simple("C4", "corridor_width")
+    if has("evac_height"): simple("C5", "evac_height")
+    if has("flat_corridor_height"): simple("C6", "flat_corridor_height")
+    # rooms
+    if has("window_area") and has("floor_area"):
+        ratio = inp["window_area"] / inp["floor_area"]
+        for nid in ("R1", "R2"):
+            n = norms[nid]
+            out.append(_item(n, f'Терезе/еден қатынасы = {ratio:.3f} (1/{1/ratio:.1f})',
+                             round(ratio, 4), _cmp(n["operator"], ratio, n["value"])))
+    if inp.get("class34"):
+        if has("bedroom_area"): simple("R3", "bedroom_area")
+        if has("living_width"): simple("R4", "living_width")
+        if has("bedroom_width"): simple("R5", "bedroom_width")
+    # evacuation exits
+    if has("floor_flats_area"):
+        n = norms["E1"]
+        need2 = inp["floor_flats_area"] > n["value"]
+        ok = (not need2) or inp.get("exits", 1) >= 2
+        out.append(_item(n, "Қабаттағы пәтерлер ауданы / эвакуациялық шығу саны",
+                         f'{inp["floor_flats_area"]:g} м², шығу: {inp.get("exits",1)}', ok,
+                         "Аудан 500 м²-ден артық болса, кемінде 2 шығу керек" if need2 else "Бір шығу жеткілікті"))
+    # accessibility
+    if has("door_width"): simple("A1", "door_width")
+    if has("threshold"): simple("A2", "threshold")
+    if has("tambour_side"): simple("A3", "tambour_side")
+    if has("fence_gap"): simple("A4", "fence_gap")
+    return out
