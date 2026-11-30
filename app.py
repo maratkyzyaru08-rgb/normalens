@@ -18,15 +18,42 @@ LOCAL_KB = os.path.join(os.path.dirname(__file__), "norms.csv")
 SYSTEM_PROMPT = """Сен ҚР құрылыс нормалары бойынша көмекші жүйесің (NormaLens).
 Ережелер:
 1. Тек төменде берілген білім базасының тармақтарына сүйен. Өз жадыңнан норма, сан немесе тармақ нөмірін қоспа.
-2. Әр қорытындыда норма атауын, тармақ нөмірін және құжат редакциясын көрсет.
+2. Әр қорытындыда нормативтік тармақты (құжат атауы мен тармақ нөмірі) көрсет.
 3. Сан есебін өзің жасама: «сәйкес / сәйкес емес» нәтижесі дайын берілген, соны қолдан.
 4. Жауапты қарапайым қазақ тілінде, қысқа жаз.
 5. Сәйкес емес параметр болса, қалай түзетуге болатынын нақты ұсын (мысалы, ені қанша болуы керек).
 6. Сұрақтың жауабы білім базасында жоқ болса, тек «білім базасында жоқ» деп жауап бер.
-7. Базада тармақ нөмірі «ТОЛТЫРЫҢЫЗ» деп тұрса, нөмір әлі расталмағанын ескерт."""
+7. Мин мен Макс бос болса, ол жағынан шектеу жоқ деп есепте."""
 
-REQUIRED_COLS = ["param_id", "object_type", "parameter", "unit", "comparator",
-                 "limit", "requirement", "norm_name", "clause", "edition"]
+REQUIRED_COLS = ["object_type", "parameter", "min", "max", "clause", "requirement"]
+
+
+def read_table(src) -> pd.DataFrame:
+    """CSV-ді төзімді оқу: үтір/нүктелі үтір, BOM, артық бағандар."""
+    kwargs = dict(sep=None, engine="python", encoding="utf-8-sig",
+                  on_bad_lines="skip", skipinitialspace=True)
+    df = pd.read_csv(src, **kwargs)
+    df.columns = [str(c).strip().lstrip("\ufeff") for c in df.columns]
+    return df
+
+
+def normalize(df: pd.DataFrame) -> pd.DataFrame:
+    """Қазақша баған атауларын ішкі атауларға келтіру."""
+    mapping = {}
+    for c in df.columns:
+        lc = c.lower()
+        if "нысан" in lc: mapping[c] = "object_type"
+        elif "параметр" in lc: mapping[c] = "parameter"
+        elif "мин" in lc: mapping[c] = "min"
+        elif "макс" in lc: mapping[c] = "max"
+        elif "норматив" in lc: mapping[c] = "clause"
+        elif "талап" in lc: mapping[c] = "requirement"
+    df = df.rename(columns=mapping)
+    for col in ("min", "max"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col].astype(str).str.replace(",", ".", regex=False),
+                                    errors="coerce")
+    return df
 
 
 @st.cache_data(ttl=600, show_spinner="Білім базасы жүктелуде...")
@@ -34,22 +61,29 @@ def load_kb() -> tuple[pd.DataFrame, str]:
     """Алдымен Google Sheets, болмаса norms.csv."""
     url = st.secrets.get("SHEET_CSV_URL", "") if hasattr(st, "secrets") else ""
     source = "norms.csv (жергілікті)"
-    try:
-        if url:
-            df = pd.read_csv(url)
+    df = None
+    if url:
+        try:
+            df = normalize(read_table(url))
             source = "Google Sheets"
-        else:
-            df = pd.read_csv(LOCAL_KB)
-    except Exception:
-        df = pd.read_csv(LOCAL_KB)
-        source = "norms.csv (Google Sheets ашылмады)"
-    df.columns = [c.strip() for c in df.columns]
+            if not set(REQUIRED_COLS).issubset(df.columns):
+                df = None
+                source = "norms.csv (Sheets бағандары сәйкес емес)"
+        except Exception:
+            df = None
+            source = "norms.csv (Google Sheets ашылмады)"
+    if df is None:
+        df = normalize(read_table(LOCAL_KB))
     missing = [c for c in REQUIRED_COLS if c not in df.columns]
     if missing:
-        st.error(f"Кестеде бағандар жетіспейді: {missing}")
+        st.error(f"Кестеде бағандар жетіспейді: {missing}. Табылған: {list(df.columns)}")
         st.stop()
-    df["limit"] = pd.to_numeric(df["limit"], errors="coerce")
-    return df.dropna(subset=["limit"]), source
+    df = df.dropna(subset=["object_type", "parameter"]).reset_index(drop=True)
+    df = df[~(df["min"].isna() & df["max"].isna())].reset_index(drop=True)
+    if df.empty:
+        st.error("Білім базасында жарамды қатар жоқ.")
+        st.stop()
+    return df, source
 
 
 def get_client():
@@ -62,17 +96,22 @@ def get_client():
 def check_values(rows: pd.DataFrame, values: dict) -> list[dict]:
     """Сан салыстыру: тек Python."""
     results = []
-    for _, r in rows.iterrows():
-        val = values.get(r["param_id"])
+    for idx, r in rows.iterrows():
+        val = values.get(idx)
         if val is None:
             continue
-        ok = val >= r["limit"] if r["comparator"].strip() == ">=" else val <= r["limit"]
+        lo = None if pd.isna(r["min"]) else float(r["min"])
+        hi = None if pd.isna(r["max"]) else float(r["max"])
+        if lo is not None and val < lo:
+            status, note = "сәйкес емес", f"мән минимумнан кіші (кемінде {lo:g} болуы керек)"
+        elif hi is not None and val > hi:
+            status, note = "сәйкес емес", f"мән максимумнан үлкен (көбі {hi:g} болуы керек)"
+        else:
+            status, note = "сәйкес", "рұқсат етілген аралықта"
         results.append({
-            "parameter": r["parameter"], "unit": r["unit"],
-            "your_value": round(float(val), 3), "comparator": r["comparator"],
-            "limit": float(r["limit"]), "status": "сәйкес" if ok else "сәйкес емес",
-            "requirement": r["requirement"], "norm_name": r["norm_name"],
-            "clause": r["clause"], "edition": r["edition"],
+            "parameter": r["parameter"], "your_value": round(float(val), 3),
+            "min": lo, "max": hi, "status": status, "note": note,
+            "requirement": r["requirement"], "clause": r["clause"],
         })
     return results
 
@@ -92,6 +131,13 @@ def ask_ai(client, user_text: str, kb_rows: pd.DataFrame, results: list[dict] | 
         return resp.text or "Жауап келмеді."
     except Exception as e:
         return f"ЖИ қатесі: {e}"
+
+
+def range_text(r: dict) -> str:
+    lo, hi = r["min"], r["max"]
+    if lo is not None and hi is not None:
+        return f"{lo:g} – {hi:g}"
+    return f"кемінде {lo:g}" if lo is not None else f"көбі {hi:g}"
 
 
 def find_font() -> str | None:
@@ -123,8 +169,8 @@ def build_pdf(obj: str, results: list[dict], explanation: str) -> bytes:
     pdf.ln(3)
     for r in results:
         line(f"{r['parameter']}: {r['status'].upper()}", 12)
-        line(f"  Сіздің мәніңіз: {r['your_value']} {r['unit']}; талап: {r['comparator']} {r['limit']} {r['unit']}")
-        line(f"  {r['norm_name']}, тармақ {r['clause']}, редакция: {r['edition']}")
+        line(f"  Сіздің мәніңіз: {r['your_value']}; талап: {range_text(r)}")
+        line(f"  {r['clause']}")
         pdf.ln(1)
     pdf.ln(2)
     line("ЖИ түсіндірмесі", 13)
@@ -149,19 +195,12 @@ rows = kb[kb["object_type"] == obj]
 
 st.subheader("2. Өлшемдерді енгізіңіз")
 values: dict = {}
-for _, r in rows.iterrows():
-    pid = r["param_id"]
-    if pid == "window_ratio":
-        c1, c2 = st.columns(2)
-        win = c1.number_input("Терезе ауданы, м²", min_value=0.0, value=0.0, step=0.1, key=f"w_{obj}")
-        floor = c2.number_input("Еден ауданы, м²", min_value=0.0, value=0.0, step=0.1, key=f"f_{obj}")
-        if floor > 0:
-            values[pid] = win / floor
-    else:
-        v = st.number_input(f"{r['parameter']}, {r['unit']}", min_value=0.0, value=0.0,
-                            step=0.05, format="%.2f", key=f"{pid}_{obj}")
-        if v > 0:
-            values[pid] = v
+for idx, r in rows.iterrows():
+    v = st.number_input(r["parameter"], min_value=0.0, value=0.0, step=0.05,
+                        format="%.2f", key=f"p_{idx}")
+    if v > 0:
+        values[idx] = v
+st.caption("Мәні 0 болған өрістер тексерілмейді.")
 
 if st.button("✅ Тексеру", type="primary"):
     if not values:
@@ -182,8 +221,8 @@ if st.session_state.get("results") and st.session_state.get("obj") == obj:
     st.subheader("3. Нәтиже")
     table = pd.DataFrame([{
         "Параметр": r["parameter"],
-        "Сіздің мән": f"{r['your_value']} {r['unit']}",
-        "Талап": f"{r['comparator']} {r['limit']} {r['unit']}",
+        "Сіздің мән": r["your_value"],
+        "Талап": range_text(r),
         "Нәтиже": ("✅ " if r["status"] == "сәйкес" else "❌ ") + r["status"],
         "Тармақ": r["clause"],
     } for r in results])
